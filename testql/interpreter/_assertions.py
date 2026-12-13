@@ -4,12 +4,42 @@ from __future__ import annotations
 
 from typing import Any
 import json
+import re
 from pathlib import Path
 
 from testql.base import StepResult, StepStatus
 
 from ._parser import OqlLine
 from ._api_runner import _navigate_json_path
+
+
+def _parse_assert_literal(expected_str: str) -> Any:
+    """Convert an ASSERT_JSON literal token into a Python value."""
+    literal = expected_str.strip().strip("\"'")
+    lowered = literal.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    if lowered in {"null", "none"}:
+        return None
+    try:
+        return float(literal) if "." in literal else int(literal)
+    except ValueError:
+        return literal
+
+
+def _resolve_assert_operand(interpreter: Any, path: str) -> Any:
+    """Resolve a dotted/bracketed ASSERT_JSON path against virtual vars or the response."""
+    if path.startswith("_"):
+        match = re.match(r"^(_[A-Za-z0-9_]+)(?:\.(.+))?$", path)
+        if match:
+            root_name = match.group(1)
+            remainder = match.group(2)
+            root_obj = interpreter.vars.get(root_name)
+            return _navigate_json_path(root_obj, remainder) if remainder else root_obj
+        return interpreter.vars.get(path)
+    return _navigate_json_path(interpreter.last_response, path)
 
 
 _COMPARE_OPS: dict[str, Any] = {
@@ -109,8 +139,6 @@ class AssertionsMixin:
 
     def _cmd_assert_json(self, args: str, line: OqlLine) -> None:
         """ASSERT_JSON path op value — e.g. ASSERT_JSON data.length > 0"""
-        import re
-
         parts = args.strip().split(None, 2)
         if len(parts) < 3:
             raise ValueError("ASSERT_JSON requires <path> <op> <value>")
@@ -127,23 +155,10 @@ class AssertionsMixin:
             if self._skip_if_optional_unreachable(desc):
                 return
 
-        # Support virtual fields like _status and nested virtual paths
-        # like _encoder_status.error.
-        if path.startswith("_"):
-            match = re.match(r"^(_[A-Za-z0-9_]+)(?:\.(.+))?$", path)
-            if match:
-                root_name = match.group(1)
-                remainder = match.group(2)
-                root_obj = self.vars.get(root_name)
-                obj = _navigate_json_path(root_obj, remainder) if remainder else root_obj
-            else:
-                obj = self.vars.get(path)
-        else:
-            obj = _navigate_json_path(self.last_response, path)
-        
+        obj = _resolve_assert_operand(self, path)
+
         # Handle None values - fail assertion if path not found
         if obj is None:
-            desc = f"ASSERT_JSON {path} {op} {expected_str}"
             self.out.step("  ❌", f"{desc} (path not found)")
             self.errors.append(f"L{line.number}: {desc} failed (path '{path}' not found in response)")
             self.results.append(StepResult(
@@ -151,23 +166,10 @@ class AssertionsMixin:
             ))
             return
 
-        literal = expected_str.strip().strip("\"'")
-        lowered = literal.lower()
-        if lowered == "true":
-            expected = True
-        elif lowered == "false":
-            expected = False
-        elif lowered in {"null", "none"}:
-            expected = None
-        else:
-            try:
-                expected = float(literal) if "." in literal else int(literal)
-            except ValueError:
-                expected = literal
+        expected = _parse_assert_literal(expected_str)
 
         cmp_fn = _COMPARE_OPS.get(op)
         ok = cmp_fn(obj, expected) if cmp_fn else False
-        desc = f"ASSERT_JSON {path} {op} {expected_str}"
 
         if ok:
             self.out.step("  ✅", f"{desc} (actual: {obj})")
