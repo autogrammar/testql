@@ -61,7 +61,9 @@
           "Dockerfile.e2e",
           "compose.yml",
           "docker-compose.yml",
-          "compose.e2e.yml"
+          "compose.e2e.yml",
+          "docs/**",
+          "errors/**"
         ]
       },
       "infrastructure": {
